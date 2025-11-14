@@ -88,7 +88,7 @@ export default function AddressPage() {
     localStorage.setItem('selectedAddress', JSON.stringify(selectedAddress));
     
     // Navigate to payment
-    router.push('/payment');
+    router.push('/checkout');
   };
 
   const handleSaveAddress = async () => {
@@ -227,7 +227,7 @@ export default function AddressPage() {
             <button 
               onClick={() => {
                 if (selectedAddress) {
-                  router.push('/payment');
+                  router.push('/checkout');
                 } else {
                   toast({
                     variant: "destructive",
