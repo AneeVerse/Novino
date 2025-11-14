@@ -13,7 +13,7 @@ import Footer from "@/components/footer"
 import { useRouter, useParams, useSearchParams } from "next/navigation"
 import { useCallback } from "react"
 import { useCart } from '@/contexts/CartContext'
-import { formatPrice } from '@/lib/utils'
+import { formatPrice, getProductUrl, slugifySegment } from '@/lib/utils'
 import Preloader from "@/components/ui/preloader"
 import { SITE_URL, generateProductSchema, generateBreadcrumbSchema, generateFAQSchema } from "@/lib/seo"
 import SchemaInjector from "@/components/seo/SchemaInjector"
@@ -145,11 +145,34 @@ export default function ProductDetail() {
   }, []);
 
   // Next.js useParams returns string | string[] | undefined
-  const rawId = params?.id
-  // Extract single string ID
-  const paramId = Array.isArray(rawId) ? rawId[0] : rawId
-  // Use raw string ID for API calls
-  const productId = paramId && paramId !== 'undefined' ? paramId : null
+  const rawSlugParam = (params as any)?.slug ?? (params as any)?.id
+  const slugSegments = Array.isArray(rawSlugParam)
+    ? rawSlugParam
+    : rawSlugParam
+      ? [rawSlugParam]
+      : []
+
+  const categorySegmentFromUrl =
+    slugSegments.length > 1 ? slugSegments[slugSegments.length - 2] : null
+  const productSegmentFromUrl =
+    slugSegments.length > 0 ? slugSegments[slugSegments.length - 1] : null
+
+  const normalizedCategoryFromUrl = categorySegmentFromUrl
+    ? slugifySegment(categorySegmentFromUrl, { fallback: '' })
+    : null
+  const normalizedProductFromUrl = productSegmentFromUrl
+    ? slugifySegment(productSegmentFromUrl, { fallback: '' })
+    : null
+
+  const numericProductId =
+    productSegmentFromUrl && /^[0-9]+$/.test(productSegmentFromUrl)
+      ? parseInt(productSegmentFromUrl, 10)
+      : null
+
+  const productId =
+    productSegmentFromUrl && productSegmentFromUrl !== 'undefined'
+      ? productSegmentFromUrl
+      : null
   const isValidId = typeof productId === 'string' && productId.length > 0
   const [isInvalidRoute, setIsInvalidRoute] = useState(false)
 
@@ -162,16 +185,77 @@ export default function ProductDetail() {
   // Add the cart context
   const { addToCart } = useCart();
 
+  const resolveStaticProduct = useCallback(
+    (
+      identifier: string | null,
+      normalizedCategory?: string | null
+    ): ProductWithDescription | undefined => {
+      if (!identifier) return undefined
+
+      const allStaticProducts = [
+        ...paintingProductData,
+        ...artefactProducts
+      ] as unknown as ProductWithDescription[]
+
+      const normalizedIdentifier = slugifySegment(identifier, { fallback: '' })
+      const normalizedCategorySlug = normalizedCategory
+        ? slugifySegment(normalizedCategory, { fallback: '' })
+        : null
+      const numericCandidate = /^[0-9]+$/.test(identifier)
+        ? parseInt(identifier, 10)
+        : null
+
+      return allStaticProducts.find((item) => {
+        const candidateId =
+          typeof item.id === 'number'
+            ? item.id
+            : typeof item.id === 'string'
+              ? parseInt(item.id, 10)
+              : null
+
+        if (numericCandidate !== null && candidateId === numericCandidate) {
+          return true
+        }
+
+        const candidateCategorySlug = slugifySegment(item.category, { fallback: 'product' })
+        const candidateNameSource =
+          (item as any)?.slug ??
+          item.name ??
+          (item as any)?.title ??
+          (typeof item.id !== 'undefined' ? item.id.toString() : '')
+        const candidateNameSlug = slugifySegment(candidateNameSource, { fallback: '' })
+
+        if (normalizedCategorySlug) {
+          return (
+            candidateCategorySlug === normalizedCategorySlug &&
+            candidateNameSlug === normalizedIdentifier
+          )
+        }
+
+        return (
+          candidateNameSlug === normalizedIdentifier ||
+          `${candidateCategorySlug}/${candidateNameSlug}` === normalizedIdentifier
+        )
+      })
+    },
+    []
+  )
+
   // If we detect an invalid route, we could redirect programmatically
   useEffect(() => {
-    if (paramId === 'undefined' && paintingProductData.length > 0) {
-      // If we have undefined in the URL, redirect to the first valid product
-      const firstValidProduct = paintingProductData[0]
+    if (!isValidId && paintingProductData.length > 0) {
+      const firstValidProduct = paintingProductData[0] as ProductWithDescription
       if (firstValidProduct?.id) {
-        router.replace(`/product/${firstValidProduct.id}`)
+        const redirectUrl = getProductUrl({
+          id: firstValidProduct.id,
+          slug: (firstValidProduct as any)?.slug,
+          category: firstValidProduct.category,
+          name: firstValidProduct.name
+        })
+        router.replace(redirectUrl)
       }
     }
-  }, [paramId, router])
+  }, [isValidId, router])
 
   useEffect(() => {
     async function fetchProduct() {
@@ -223,17 +307,22 @@ export default function ProductDetail() {
           const data = await response.json();
           console.log('API data received:', data);
           
-          if (data && (data.id || data._id)) {
-            // Check if product has a slug and we're currently using an ID in the URL
-            // If so, redirect to the slug URL for better SEO
-            if (data.slug && (safeProductId === data._id?.toString() || safeProductId === data.id?.toString() || /^[0-9a-fA-F]{24}$/.test(safeProductId))) {
-              // We're using an ID but product has a slug - redirect to slug URL
-              // Preserve the variant query parameter if present
-              const variantParam = searchParams.get('variant');
-              const redirectUrl = variantParam 
-                ? `/product/${data.slug}?variant=${variantParam}`
-                : `/product/${data.slug}`;
-              console.log('Redirecting to slug URL:', redirectUrl);
+          if (data && (data.id || data._id || data.slug)) {
+            const desiredProductUrl = getProductUrl({
+              id: data.id ?? data._id,
+              slug: data.slug ?? undefined,
+              category: data.category,
+              name: data.name,
+              type: data.type
+            });
+            const variantParam = searchParams.get('variant');
+            const redirectUrl = variantParam 
+              ? `${desiredProductUrl}?variant=${variantParam}`
+              : desiredProductUrl;
+            const currentPathname = typeof window !== 'undefined' ? window.location.pathname : null;
+
+            if (currentPathname && currentPathname !== desiredProductUrl) {
+              console.log('Redirecting to canonical product URL:', redirectUrl);
               router.replace(redirectUrl);
               return;
             }
@@ -324,13 +413,8 @@ export default function ProductDetail() {
             console.error('Could not read API error response');
           }
           
-          // Attempt to find the product in painting products first
-          let fallbackProduct: ProductWithDescription | undefined = paintingProductData.find(p => p.id === safeProductId)
-          
-          // If not found in paintings, try to find in artefacts
-          if (!fallbackProduct) {
-            fallbackProduct = artefactProducts.find(p => p.id === safeProductId)
-          }
+          // Attempt to find the product in static data using slug or ID
+          let fallbackProduct = resolveStaticProduct(safeProductId, normalizedCategoryFromUrl)
           
           // If still not found, use default
           if (!fallbackProduct) {
@@ -368,8 +452,8 @@ export default function ProductDetail() {
         console.error('Error fetching product:', err);
         
         // Fallback to local data on error
-        const fallbackProduct = paintingProductData.find(p => p.id === productId) || 
-          artefactProducts.find(p => p.id === productId) || 
+        const fallbackProduct =
+          resolveStaticProduct(productId, normalizedCategoryFromUrl) ||
           paintingProductData[0] || {
             id: 1,
             name: "ABSTRACT ELEGANCE",
@@ -391,6 +475,7 @@ export default function ProductDetail() {
         const frameVars = Array.isArray(typedFallback.variants)
           ? typedFallback.variants.filter((v: any) => v.type === 'frame')
           : [];
+
         // Don't reset selectedVariant here - let the URL parameter effect handle it
         setCategoryName(typedFallback.category);
         setProduct(typedFallback);
@@ -402,7 +487,7 @@ export default function ProductDetail() {
     }
     
     fetchProduct()
-  }, [productId, router])
+  }, [productId, router, resolveStaticProduct, normalizedCategoryFromUrl, searchParams])
 
   const [currentImageSrc, setCurrentImageSrc] = useState<string | null>(null);
   const [previousImageSrc, setPreviousImageSrc] = useState<string | null>(null);
@@ -607,11 +692,21 @@ export default function ProductDetail() {
   const productImage = resolvedProductImage;
 
   // Generate breadcrumbs
-  const productUrl = product.slug || product.id?.toString() || productId?.toString() || '';
+  const canonicalProductPath = getProductUrl({
+    id: product.id,
+    slug: (product as any)?.slug,
+    category: categoryName || product.category,
+    name: product.name,
+    title: product.name,
+    type: product.type
+  });
+  const canonicalProductUrl = `${SITE_URL}${canonicalProductPath}`;
+  const productSlugPath = canonicalProductPath.replace(/^\/product\//, '');
+  const productSlugOnly = productSlugPath.split('/').pop() || productSlugPath || productId?.toString() || '';
   const breadcrumbs = [
     { name: 'Home', url: SITE_URL },
     { name: categoryName || 'Products', url: `${SITE_URL}/${product.type === 'artefact' ? 'artefacts' : 'paintings'}` },
-    { name: product.name || 'Product', url: `${SITE_URL}/product/${productUrl}` },
+    { name: product.name || 'Product', url: canonicalProductUrl },
   ];
 
   // Generate schemas
@@ -623,8 +718,8 @@ export default function ProductDetail() {
     price: product.price,
     basePrice: product.basePrice,
     category: categoryName || product.category,
-    slug: product.slug || productUrl,
-    id: product.id?.toString() || productUrl,
+    slug: productSlugPath,
+    id: product.id?.toString() || productSlugOnly,
     availability: 'https://schema.org/InStock',
     brand: 'Novino.io',
   } : null;
@@ -715,17 +810,31 @@ export default function ProductDetail() {
                   className="md:col-span-4 md:col-start-1 flex flex-col gap-4 order-1 md:order-1 md:ml-12" 
                   data-product-image
                 >
-                  <div 
-                    className="relative w-full h-[360px] sm:h-[440px] lg:h-[500px] overflow-hidden select-none bg-black/20 rounded-sm group cursor-pointer"
+                <div 
+                  className="relative w-full h-[360px] sm:h-[440px] lg:h-[500px] select-none group cursor-pointer overflow-visible"
                     onMouseEnter={() => setIsAutoScrolling(false)}
                     onMouseLeave={() => setIsAutoScrolling(true)}
-                  >
+                >
+                  {/* Circular gradient glow that overflows and blends with background */}
+                  <div
+                    className="absolute left-1/2 top-1/2 -translate-x-1/2 -translate-y-1/2 z-0 pointer-events-none"
+                    style={{
+                      width: '140%',
+                      height: '140%',
+                      background: 'radial-gradient(circle, rgba(245,233,215,0.85) 0%, rgba(232,204,173,0.6) 35%, rgba(196,181,170,0.35) 60%, rgba(120,100,85,0.15) 80%, rgba(45,45,45,0) 100%)',
+                      borderRadius: '50%',
+                      filter: 'blur(40px)',
+                    }}
+                  />
+                  
+                  {/* Image container with light background */}
+                  <div className="relative w-full h-full bg-[#f7f3ee] rounded-[28px] overflow-hidden shadow-[0_12px_24px_-18px_rgba(0,0,0,0.45)] z-10">
                     {previousImageSrc && (
                       <Image
                         src={previousImageSrc}
                         alt={product.name || "Previous product image"}
                         fill
-                        style={{ objectFit: 'cover', objectPosition: 'center', opacity: previousImageOpacity }}
+                        style={{ objectFit: 'contain', objectPosition: 'center', opacity: previousImageOpacity }}
                         priority
                         className="pointer-events-none transition-all duration-700 ease-out"
                         draggable={false}
@@ -735,14 +844,16 @@ export default function ProductDetail() {
                       src={currentImageSrc ?? displayedImage ?? resolvedProductImage}
                       alt={product.name || "Product Image"}
                       fill
-                      style={{ objectFit: 'cover', objectPosition: 'center', opacity: currentImageOpacity }}
+                      style={{ objectFit: 'contain', objectPosition: 'center', opacity: currentImageOpacity }}
                       priority
-                      className="pointer-events-none transition-all duration-700 ease-out group-hover:scale-105"
+                      className="pointer-events-none transition-all duration-700 ease-out group-hover:scale-[1.02]"
                       draggable={false}
                     />
-                    
-                    <div className="absolute inset-0 bg-white/0 group-hover:bg-white/5 transition-all duration-500 pointer-events-none" />
                   </div>
+                  
+                  {/* Subtle hover overlay */}
+                  <div className="absolute inset-0 bg-white/0 group-hover:bg-white/5 transition-all duration-500 pointer-events-none z-20 rounded-[28px]" />
+                </div>
 
                   {/* Thumbnail Gallery - Changes based on variant hover/select */}
                   {displayImages.length > 1 && (
@@ -823,7 +934,15 @@ export default function ProductDetail() {
                             onMouseLeave={() => setHoveredVariant(null)}
                             onClick={() => {
                               // Navigate to the product when clicked
-                              window.location.href = `/product/${variant.id}`;
+                              const targetUrl = getProductUrl({
+                                id: variant.id,
+                                slug: variant.slug,
+                                category: variant.category || categoryName,
+                                name: variant.name,
+                                title: variant.name,
+                                type: variant.type || product?.type
+                              });
+                              window.location.href = targetUrl;
                             }}
                             className={`relative flex-shrink-0 w-20 h-20 sm:w-24 sm:h-24 overflow-hidden border-2 transition-all duration-300 rounded-sm group ${
                               hoveredVariant?.id === variant.id
@@ -1013,7 +1132,14 @@ export default function ProductDetail() {
                   const productImage = relatedProduct.images?.[0] || relatedProduct.image || '/images/placeholder.png';
                   const productPrice = relatedProduct.basePrice || relatedProduct.price || 'Price on request';
                   const productName = relatedProduct.name || 'Untitled';
-                  const productLink = `/product/${relatedProduct.id}`;
+                  const productLink = getProductUrl({
+                    id: relatedProduct.id,
+                    slug: relatedProduct.slug,
+                    category: relatedProduct.categoryName || relatedProduct.category,
+                    name: relatedProduct.name,
+                    title: relatedProduct.name,
+                    type: relatedProduct.type
+                  });
                   
                   return (
                     <Link 
